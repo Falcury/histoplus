@@ -29,6 +29,7 @@ def detect_tissue_on_wsi(
     tile_size_at_base_mpp: int = 224,
     default_mpp_max: float = 0.23,
     mpp_rtol: float = 0.2,
+    disable_otsu: bool = False,
 ) -> tuple[np.ndarray, int]:
     """Detect tissue on WSI using Otsu's thresholding."""
     downsample_factor = target_mpp / base_mpp
@@ -56,27 +57,46 @@ def detect_tissue_on_wsi(
         dz_level_at_target_mpp
     ]
 
-    mask = _apply_otsu_threshold(slide, width_at_target_mpp, height_at_target_mpp)
+    if disable_otsu or matter_threshold >= 1.0:
+        # Fast path: no thumbnail read, include everything
 
-    num_cols = math.floor(width_at_target_mpp / tile_size_at_target_mpp)
-    num_rows = math.floor(height_at_target_mpp / tile_size_at_target_mpp)
+        num_cols = width_at_target_mpp // tile_size_at_target_mpp
+        num_rows = height_at_target_mpp // tile_size_at_target_mpp
 
-    # Crop mask to make it reshapable (fix the math.floor)
-    mask_cropped = mask[
-        : num_rows * tile_size_at_target_mpp, : num_cols * tile_size_at_target_mpp
-    ]
+        rows = np.arange(num_rows, dtype=int)
+        cols = np.arange(num_cols, dtype=int)
+        rr, cc = np.meshgrid(rows, cols, indexing="ij")  # rr shape (rows, cols)
 
-    tiles = mask_cropped.reshape(
-        num_rows, tile_size_at_target_mpp, num_cols, tile_size_at_target_mpp
-    )
-    tissue_scores = tiles.mean(axis=(1, 3))
+        tissue_coords = np.stack([rr.ravel(), cc.ravel()], axis=1).astype(int)
+        tissue_coords[:, [0, 1]] = tissue_coords[:, [1, 0]]  # -> (col, row)
 
-    tissue_coords = np.array(np.nonzero(tissue_scores < matter_threshold))
-    tissue_coords = np.transpose(tissue_coords).astype(int)
+        logger.info(f"Otsu disabled: returning all {len(tissue_coords)} tiles.")
+        return tissue_coords, dz_level_at_base_mpp
 
-    # Swapping columns to respect Openslide's conventions
-    tissue_coords[:, [0, 1]] = tissue_coords[:, [1, 0]]
+    else:
+        mask = _apply_otsu_threshold(slide, width_at_target_mpp, height_at_target_mpp)
 
-    logger.info(f"Found {len(tissue_coords)} tiles with Otsu's threshold.")
+        mask_h, mask_w = mask.shape  # note: (rows, cols) = (height, width)
 
-    return tissue_coords, dz_level_at_base_mpp
+        num_cols = mask_w // tile_size_at_target_mpp
+        num_rows = mask_h // tile_size_at_target_mpp
+
+        mask_cropped = mask[
+                       : num_rows * tile_size_at_target_mpp,
+                       : num_cols * tile_size_at_target_mpp,
+                       ]
+
+        tiles = mask_cropped.reshape(
+            num_rows, tile_size_at_target_mpp, num_cols, tile_size_at_target_mpp
+        )
+        tissue_scores = tiles.mean(axis=(1, 3))
+
+        tissue_coords = np.array(np.nonzero(tissue_scores < matter_threshold))
+        tissue_coords = np.transpose(tissue_coords).astype(int)
+
+        # Swapping columns to respect Openslide's conventions
+        tissue_coords[:, [0, 1]] = tissue_coords[:, [1, 0]]
+
+        logger.info(f"Found {len(tissue_coords)} tiles with Otsu's threshold.")
+
+        return tissue_coords, dz_level_at_base_mpp
