@@ -12,6 +12,34 @@ from skimage.filters import threshold_otsu
 from histoplus.helpers.tiling.optimal_mpp import get_tiling_slide_level
 
 
+def _get_safe_deepzoom_level_dimensions(
+    slide: OpenSlide,
+    deepzoom: DeepZoomGenerator,
+    deepzoom_level: int,
+) -> tuple[int, int]:
+    """Return DeepZoom dimensions clamped to the matching pyramid level.
+
+    Some slides declare a level-0 dimension that is one pixel larger than the
+    actual tiled data. OpenSlide's DeepZoom dimensions inherit that phantom
+    edge, while the corresponding lower pyramid level often exposes the true
+    readable size. Clamping prevents the full-slide tiling path from creating
+    coordinates for that unreadable edge without dropping real partial tiles.
+    """
+    width, height = deepzoom.level_dimensions[deepzoom_level]
+    downsample = 2 ** (deepzoom.level_count - 1 - deepzoom_level)
+
+    level_idx = int(
+        np.abs(np.asarray(slide.level_downsamples, dtype=float) - downsample).argmin()
+    )
+    level_downsample = slide.level_downsamples[level_idx]
+    if math.isclose(level_downsample, downsample, rel_tol=0.01):
+        level_width, level_height = slide.level_dimensions[level_idx]
+        width = min(width, level_width)
+        height = min(height, level_height)
+
+    return width, height
+
+
 def _apply_otsu_threshold(
     slide: OpenSlide, mask_width: int, mask_height: int
 ) -> np.ndarray:
@@ -60,8 +88,14 @@ def detect_tissue_on_wsi(
     if disable_otsu or matter_threshold >= 1.0:
         # Fast path: no thumbnail read, include everything
 
-        num_cols = width_at_target_mpp // tile_size_at_target_mpp
-        num_rows = height_at_target_mpp // tile_size_at_target_mpp
+        width_at_base_mpp, height_at_base_mpp = _get_safe_deepzoom_level_dimensions(
+            slide,
+            deepzoom,
+            dz_level_at_base_mpp,
+        )
+
+        num_cols = math.ceil(width_at_base_mpp / tile_size_at_base_mpp)
+        num_rows = math.ceil(height_at_base_mpp / tile_size_at_base_mpp)
 
         rows = np.arange(num_rows, dtype=int)
         cols = np.arange(num_cols, dtype=int)

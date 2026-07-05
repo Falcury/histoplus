@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import numpy as np
-from openslide import OpenSlide
+from openslide import OpenSlide, OpenSlideError
 from openslide.deepzoom import DeepZoomGenerator
 from PIL import Image
 from torch.utils.data import Dataset
@@ -93,7 +93,7 @@ class TilesMap(Dataset):
         self._tissue_coords = tissue_coords
         if not float_coords:
             self._tissue_coords = self._tissue_coords.astype(int)
-        self._tiles_size = [tiles_size, tiles_size]
+        self._tiles_size = (tiles_size, tiles_size)
         self._metadata = metadata
 
         self.wsi = slide
@@ -146,10 +146,7 @@ class TilesMap(Dataset):
         coords = self._tissue_coords[index, :]
 
         if self.dz is not None:
-            tile = self.dz.get_tile(
-                level=int(self._tiles_level),
-                address=(coords[0], coords[1]),
-            )
+            tile = self._get_deepzoom_tile(coords)
         else:
             tile = self.wsi.read_region(
                 coords, int(self._tiles_level), self._tiles_size
@@ -183,6 +180,62 @@ class TilesMap(Dataset):
             )
         else:
             return tile
+
+    def _get_deepzoom_tile(self, coords):
+        level = int(self._tiles_level)
+        address = (coords[0], coords[1])
+        try:
+            return self.dz.get_tile(level=level, address=address)
+        except OpenSlideError as error:
+            self._refresh_slide_handle()
+            return self._get_deepzoom_edge_tile(level, address, error)
+
+    def _refresh_slide_handle(self) -> None:
+        self.wsi = OpenSlide(str(self.slide_path))
+        self.dz = DeepZoomGenerator(
+            self.wsi,
+            self.dz._z_t_downsample,
+            overlap=self.dz._z_overlap,
+            limit_bounds=self.dz._limit_bounds,
+        )
+
+    def _get_deepzoom_edge_tile(
+        self,
+        level: int,
+        address: tuple[int, int],
+        original_error: OpenSlideError,
+    ):
+        location, slide_level, size = self.dz.get_tile_coordinates(level, address)
+        level_width, level_height = self.dz.level_dimensions[level]
+        touches_right = location[0] + size[0] >= level_width
+        touches_bottom = location[1] + size[1] >= level_height
+
+        if not touches_right and not touches_bottom:
+            raise original_error
+
+        max_x_trim = min(256, size[0] - 1) if touches_right else 0
+        max_y_trim = min(256, size[1] - 1) if touches_bottom else 0
+
+        trim_candidates = []
+        for y_trim in range(max_y_trim + 1):
+            for x_trim in range(max_x_trim + 1):
+                if x_trim != 0 or y_trim != 0:
+                    trim_candidates.append((x_trim, y_trim))
+        trim_candidates.sort(key=lambda trim: (trim[0] + trim[1], trim[0]))
+
+        for x_trim, y_trim in trim_candidates:
+            trimmed_size = (size[0] - x_trim, size[1] - y_trim)
+            try:
+                return self.wsi.read_region(
+                    location,
+                    slide_level,
+                    trimmed_size,
+                ).convert("RGB")
+            except OpenSlideError:
+                self._refresh_slide_handle()
+                continue
+
+        raise original_error
 
     def __len__(self):
         return self.n_samples
